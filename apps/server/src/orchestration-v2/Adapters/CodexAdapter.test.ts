@@ -2533,6 +2533,57 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect(
+    "restores the current task after experimental compaction drops the replacement history",
+    () =>
+      Effect.gen(function* () {
+        const injected = yield* Deferred.make<void>();
+        let injectedParams = "";
+        const { thread } = yield* openCodexHarness({
+          scenario: "experimental-compaction-checkpoint",
+          client: {
+            userAgent: "T3 Code/0.179.0 (test)",
+            onRequest: (method, params, _ctrl, fallback) => {
+              if (method === "config/read") {
+                return Effect.succeed({
+                  config: { features: { context_management: { experimental_mode: true } } },
+                  origins: {},
+                });
+              }
+              if (method === "thread/inject_items") {
+                injectedParams = JSON.stringify(params);
+                return Deferred.succeed(injected, undefined).pipe(
+                  Effect.andThen(Effect.succeed({})),
+                );
+              }
+              return fallback();
+            },
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                // The Codex protocol exposes no replacement-history payload on this item. An
+                // empty item completion models the observed empty replacement history.
+                yield* controller.emitItem({
+                  phase: "completed",
+                  threadId,
+                  turnId,
+                  item: { type: "contextCompaction", id: "experimental-compaction" },
+                });
+                yield* Deferred.await(injected);
+                yield* controller.emitTextTurn({
+                  threadId,
+                  turnId,
+                  text: "continued",
+                });
+              }),
+          },
+        });
+        const { terminal } = yield* thread.turn("Keep repairing the paper.");
+        assert.equal(terminal.status, "completed");
+        assert.include(injectedParams, "Keep repairing the paper.");
+        assert.include(injectedParams, "t3_compaction_checkpoint");
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("compacts Codex with the native RPC and completes the compaction turn", () =>
     Effect.gen(function* () {
       const { harness, thread } = yield* openCodexHarness({

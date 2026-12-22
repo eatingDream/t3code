@@ -2488,6 +2488,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
+        const compactionCheckpointByThread = new Map<string, string>();
+        const experimentalContextManagementByThread = new Map<string, boolean>();
         const threadsAwaitingContextRestore = yield* Ref.make(new Set<string>());
         // Codex 0.171 began keeping additionalContext in the compacted history; restoring it there duplicates it.
         let compactionKeepsAdditionalContext = false;
@@ -2524,6 +2526,35 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           Effect.timeout("10 seconds"),
           Effect.catch((cause) =>
             Effect.logWarning("Failed to restore Codex additional context after compaction.", {
+              cause,
+            }),
+          ),
+        );
+        // Codex 0.179 can complete experimental compaction with an empty replacement history.
+        // Keep the current user request available so the next model sample still has the task.
+        const restoreCompactionCheckpoint = Effect.fn("CodexAdapter.restoreCompactionCheckpoint")(
+          function* (threadId: string) {
+            const checkpoint = compactionCheckpointByThread.get(threadId);
+            if (checkpoint === undefined || checkpoint.trim().length === 0) return;
+            yield* client.request("thread/inject_items", {
+              threadId,
+              items: [
+                {
+                  type: "message",
+                  role: "developer",
+                  content: [
+                    {
+                      type: "input_text",
+                      text: `<t3_compaction_checkpoint>Continue the active user task. The current user request was:\n${checkpoint}</t3_compaction_checkpoint>`,
+                    },
+                  ],
+                },
+              ],
+            });
+          },
+          Effect.timeout("10 seconds"),
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to restore the Codex compaction checkpoint.", {
               cause,
             }),
           ),
@@ -6489,6 +6520,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const closing = threadClosings.get(payload.threadId);
             threadClosings.delete(payload.threadId);
             loadedConfig.delete(payload.threadId);
+            compactionCheckpointByThread.delete(payload.threadId);
+            experimentalContextManagementByThread.delete(payload.threadId);
             yield* endOrphanTurn(payload.threadId);
             if (closing !== undefined) yield* Deferred.succeed(closing, undefined);
           }).pipe(
@@ -6716,6 +6749,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* Ref.update(threadsAwaitingContextRestore, (current) =>
                 new Set(current).add(payload.threadId),
               );
+            if (
+              payload.item.type === "contextCompaction" &&
+              experimentalContextManagementByThread.get(payload.threadId) === true
+            ) {
+              // Keep the next model sample anchored when experimental compaction returns an
+              // empty replacement history. The notification reader must remain unblocked.
+              yield* restoreCompactionCheckpoint(payload.threadId).pipe(
+                Effect.forkIn(scope, { startImmediately: true }),
+              );
+            }
             if (
               (payload.item.type === "subAgentActivity" ||
                 payload.item.type === "collabAgentToolCall") &&
@@ -9123,6 +9166,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 withAppServerDeadline("config/read"),
               );
             const configuredReasoningSummary = config?.model_reasoning_summary ?? undefined;
+            const experimentalContextManagement =
+              (
+                config as
+                  | {
+                      readonly features?: {
+                        readonly context_management?: { readonly experimental_mode?: unknown };
+                      };
+                    }
+                  | undefined
+              )?.features?.context_management?.experimental_mode === true;
             const mcpServerNames = config === undefined ? undefined : codexMcpServerNames(config);
             const pinned = loadedConfig.get(threadId);
             const asyncCompaction = yield* backgroundCompactionEnabled;
@@ -9181,6 +9234,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               else next.delete(threadId);
               return next;
             });
+            const checkpoint = turnInput.message.text.trim();
+            if (checkpoint.length > 0 && checkpoint.toLowerCase() !== "/compact") {
+              compactionCheckpointByThread.set(threadId, checkpoint.slice(0, 16_000));
+            } else {
+              compactionCheckpointByThread.delete(threadId);
+            }
+            experimentalContextManagementByThread.set(threadId, experimentalContextManagement);
             // Completion can remove the old context while turn/start is in flight.
             const previousTurns = new Map([
               ...(yield* Ref.get(settledTurns)),
